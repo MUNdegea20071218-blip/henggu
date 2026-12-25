@@ -1,0 +1,86 @@
+name: Publish the Henggu mirror
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: henggu-public-release
+  cancel-in-progress: false
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Verify public release and package current assets
+        run: |
+          node --input-type=module <<'NODE'
+          import { readFileSync, lstatSync } from 'node:fs';
+          import { createHash } from 'node:crypto';
+          import { execFileSync } from 'node:child_process';
+          import assert from 'node:assert/strict';
+          const { version, assets } = JSON.parse(readFileSync('release.json'));
+          assert.match(version,/^[a-f0-9]{12}$/);
+          assert.ok(readFileSync('index.html','utf8').includes('name="henggu-version" content="'+version+'"'));
+          assert.ok(lstatSync('assets').isDirectory());
+          const files=['index.html','release.json',...Object.keys(assets)];
+          for (const f of files) {
+            assert.match(f,/^(index\.html|release\.json|licenses\.txt|manifest\.webmanifest|icon\.(png|svg)|assets\/[A-Za-z0-9_-]+\.(css|js|json))$/);
+            assert.ok(lstatSync(f).isFile());
+            const buf=readFileSync(f);
+            assert.doesNotMatch(buf.toString(),/chatgpt\.site|\/api\/paper|\/automation\/|OAI-Sites-Authorization|sourceMappingURL=/);
+            if (f in assets) assert.equal(createHash('sha256').update(buf).digest('hex'),assets[f]);
+          }
+          execFileSync('tar',['--mtime=@0','--owner=0','--group=0','-czf','/tmp/henggu.tar.gz','--',...files]);
+          NODE
+      - name: Publish static files only
+        env:
+          HENGGU_MIRROR: ${{ secrets.HENGGU_MIRROR }}
+        run: |
+          node --input-type=module <<'NODE'
+          import {readFileSync} from 'node:fs';
+          import {setTimeout as wait} from 'node:timers/promises';
+          const body=readFileSync('/tmp/henggu.tar.gz');
+          if (!process.env.HENGGU_MIRROR || body.length>4000000) throw Error('Check deployment configuration and archive size');
+          let ok=false;
+          for(let i=0;i<3&&!ok;i++){
+            try {
+              const r=await fetch('https://deed.page/v1/sites?slug=henggu',{method:'PUT',redirect:'error',signal:AbortSignal.timeout(65000),body,headers:{'Content-Type':'application/gzip','Authorization':'Bearer '+process.env.HENGGU_MIRROR,'Idempotency-Key':process.env.GITHUB_SHA+'-'+process.env.GITHUB_RUN_ID,'X-Client':'henggu-release'}});
+              const d=await r.json();
+              ok=r.ok&&d.ok&&!d.held&&d.permanent&&d.url==='https://henggu.deed.page/';
+              if(ok) console.log('Mirror version',d.version);
+              else console.log('Host status',r.status);
+            } catch { console.log('Host request failed'); }
+            if(!ok)await wait(5000);
+          }
+          if(!ok) throw Error('Mirror not published');
+          NODE
+      - name: Confirm identical builds at both URLs
+        run: |
+          node --input-type=module <<'NODE'
+          import {readFileSync} from 'node:fs';
+          import {setTimeout as wait} from 'node:timers/promises';
+          import {createHash} from 'node:crypto';
+          const {version,assets}=JSON.parse(readFileSync('release.json'));
+          const verify=async root=>{
+            for(let i=0;i<22;i++){
+              try {
+                const get=async f=>{const r=await fetch(root+f+'?build='+version+'&check='+i,{redirect:'error',signal:AbortSignal.timeout(15000)});if(!r.ok)throw Error('HTTP '+r.status);return r};
+                const html=await (await get('')).text();
+                if (html.includes('name="henggu-version" content="'+version+'"')){
+                  for(const [path,hash] of Object.entries(assets)){
+                    if(createHash('sha256').update(new Uint8Array(await(await get(path)).arrayBuffer())).digest('hex')!==hash)throw Error('Mismatch '+path);
+                  }
+                  console.log(root,version,'verified');return;
+                }
+              } catch(e) { console.log(root,e.message); }
+              await wait(8000);
+            }
+            throw Error('Release not confirmed for '+root);
+          };
+          await Promise.all(['https://henggu.deed.page/','https://mundegea20071218-blip.github.io/henggu/'].map(verify));
+          NODE
