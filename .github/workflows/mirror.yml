@@ -32,7 +32,9 @@ jobs:
             assert.match(f,/^(index\.html|release\.json|licenses\.txt|manifest\.webmanifest|icon\.(png|svg)|assets\/[A-Za-z0-9_-]+\.(css|js|json))$/);
             assert.ok(lstatSync(f).isFile());
             const buf=readFileSync(f);
-            assert.doesNotMatch(buf.toString(),/chatgpt\.site|\/api\/paper|\/automation\/|OAI-Sites-Authorization|sourceMappingURL=/);
+            // Permit only the exact public cloud account endpoint in the UI bundle.
+            const checked=/^assets\/index-[\w-]+\.js$/.test(f) ? buf.toString().replace(/(["'`])https:\/\/henggu-vault\.mundegea20071218\.chatgpt\.site\/v1\/archive\1/g,'') : buf.toString();
+            assert.doesNotMatch(checked,/chatgpt\.site|\/api\/paper|\/automation\/|OAI-Sites-Authorization|sourceMappingURL=/);
             if (f in assets) assert.equal(createHash('sha256').update(buf).digest('hex'),assets[f]);
           }
           execFileSync('tar',['--mtime=@0','--owner=0','--group=0','-czf','/tmp/henggu.tar.gz','--',...files]);
